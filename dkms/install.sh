@@ -42,6 +42,12 @@ fi
 echo "== dkms add + build + install =="
 dkms remove -m $NAME -v $VER --all 2>/dev/null || true
 dkms add -m $NAME -v $VER
+# build first: if that fails, the previously installed version stays in place
+dkms build -m $NAME -v $VER
+# older versions would be rebuilt for every new kernel too, and fail on kernels they predate
+for old in $(dkms status -m $NAME | sed -n "s|^$NAME/\([^,:]*\)[,:].*|\1|p" | sort -u); do
+  [ "$old" = "$VER" ] || dkms remove -m $NAME -v "$old" --all
+done
 dkms install -m $NAME -v $VER --force
 dkms status -m $NAME
 
@@ -66,4 +72,5 @@ systemctl daemon-reload
 systemctl enable --now wl-wpa3.service
 
 echo "== done -- wl loaded: $(lsmod | grep -c '^wl ') =="
+echo "If an older wl was already loaded, reboot to switch to this version."
 echo "Now connect to your network from the NetworkManager wifi menu (WPA3-SAE)."

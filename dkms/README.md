@@ -11,6 +11,7 @@ sudo dkms/install.sh
 
 This registers `wl-wpa3/<version>` (from `dkms.conf`), builds the **patched** module, blacklists the in-tree drivers and
 the stock `wl`, and loads ours at boot before NetworkManager. Connect from the wifi GUI.
+Run it again to upgrade: it builds the new version first, then removes older `wl-wpa3` versions.
 
 ## The one thing that bites you
 

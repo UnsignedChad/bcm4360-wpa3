@@ -85,7 +85,8 @@ auth→assoc advancer at `0x5b79d`), the RX dispatch (`wlc_recv`), and the PMK/k
 ## Build
 
 Needs kernel headers, `gcc`, `binutils`, `python3`. The blob is **not** in this repo (proprietary).
-Builds against Linux 6.12 through 7.3 (see *Tested* below).
+Builds against Linux 6.12 through 7.4 from one source tree, so there is no version to choose: DKMS builds a
+separate module for each installed kernel (see *Tested* below).
 
 ```sh
 # 1. Get the pristine blob from broadcom-sta 6.30.223.271:
@@ -127,6 +128,9 @@ Registers the driver with DKMS (auto-rebuilds on kernel upgrades), blacklists th
 in-tree drivers + the stock `wl`, and loads ours at boot before NetworkManager. Then connect from
 the wifi GUI. Details and the one DKMS gotcha: [`dkms/README.md`](dkms/README.md). For a one-off
 manual rebuild instead, run `./build.sh` → `wl-src/wl.ko`.
+
+To upgrade from an earlier version of this driver, run `sudo dkms/install.sh` again and reboot. Do that
+*before* booting a 7.4 kernel: version 1.1 does not build there.
 
 ### Debug logging
 The driver is quiet by default. For a bug report, or to watch the WPA3/PMF state machine, enable
@@ -228,8 +232,10 @@ If the AP uses the same SSID on 2.4 and 5 GHz, wpa_supplicant picks the stronger
 
 | Kernel | How | Result |
 |---|---|---|
-| 7.3.0-9 (Ubuntu 26.10) | loaded and used, Intel MacBookPro11,1 (BCM4360), FRITZ!Box 6690 in WPA2/WPA3 mixed mode (2.4 + 5 GHz, same SSID) | 45 min SAE soak: 529 pings, 0 outages, 6 AP rekeys accepted; 16 + 16 back-to-back reconnects (SAE / WPA2) all connected, none over 5.4 s; WPA2-PSK and SAE profiles switch without reloading; clean `rmmod`/`insmod`; wrong password fails cleanly; suspend/resume reconnects by itself; no kernel warnings |
-| 6.12, 6.14, 6.17, 7.0, 7.1, 7.2 | build only, against the mainline-PPA header packages | builds |
+| 7.4.0 | version 1.2, build only, against the mainline-PPA headers with gcc 16 | builds |
+| 7.3.0-15, 6.12 | version 1.2, build only | builds |
+| 7.3.0-9 (Ubuntu 26.10) | version 1.1: loaded and used, Intel MacBookPro11,1 (BCM4360), FRITZ!Box 6690 in WPA2/WPA3 mixed mode (2.4 + 5 GHz, same SSID) | 45 min SAE soak: 529 pings, 0 outages, 6 AP rekeys accepted; 16 + 16 back-to-back reconnects (SAE / WPA2) all connected, none over 5.4 s; WPA2-PSK and SAE profiles switch without reloading; clean `rmmod`/`insmod`; wrong password fails cleanly; suspend/resume reconnects by itself; no kernel warnings |
+| 6.14, 6.17, 7.0, 7.1, 7.2 | version 1.1, build only, against the mainline-PPA header packages | builds |
 | 6.12 (Debian 13) | loaded and used, MacBookPro11,3, WPA3-only AP (previous release) | worked |
 
 ## Caveats

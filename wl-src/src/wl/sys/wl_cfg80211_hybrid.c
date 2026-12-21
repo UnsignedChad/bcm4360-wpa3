@@ -68,10 +68,16 @@ static s32 wl_cfg80211_scan(struct wiphy *wiphy, struct net_device *ndev,
            struct cfg80211_scan_request *request);
 #endif
 /* cfg80211 op signature changes tracked by the LINUX_VERSION_CODE guards below
- * (verified by building against 6.12, 6.14, 6.17, 7.0, 7.1, 7.2 and 7.3 headers):
+ * (verified by building against 6.12, 6.14, 6.17, 7.0, 7.1, 7.2, 7.3 and 7.4 headers):
  *   6.17  set_wiphy_params/set_tx_power/get_tx_power gained `int radio_idx`
  *   7.1   add_key/del_key/get_key/get_station take a wireless_dev instead of a net_device
- *   7.3   mgmt_tx receives the cookie by value (cfg80211 now assigns it) */
+ *   7.3   mgmt_tx receives the cookie by value (cfg80211 now assigns it)
+ *   7.4   add_key/del_key/get_key take an enum nl80211_key_type instead of `bool pairwise` */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+#define WL_KEY_TYPE_ARG enum nl80211_key_type type
+#else
+#define WL_KEY_TYPE_ARG bool pairwise
+#endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
 static s32 wl_cfg80211_set_wiphy_params(struct wiphy *wiphy, int radio_idx, u32 changed);
 #else
@@ -137,12 +143,12 @@ static s32 wl_cfg80211_config_default_key(struct wiphy *wiphy,
 #endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 static s32 wl_cfg80211_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
-           int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
+           int link_id, u8 key_idx, WL_KEY_TYPE_ARG, const u8 *mac_addr,
            struct key_params *params);
 static s32 wl_cfg80211_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
-           int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr);
+           int link_id, u8 key_idx, WL_KEY_TYPE_ARG, const u8 *mac_addr);
 static s32 wl_cfg80211_get_key(struct wiphy *wiphy, struct wireless_dev *wdev,
-           int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
+           int link_id, u8 key_idx, WL_KEY_TYPE_ARG, const u8 *mac_addr,
            void *cookie,
            void (*callback) (void *cookie, struct key_params *params));
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
@@ -204,6 +210,7 @@ static s32 wl_notify_scan_status(struct wl_cfg80211_priv *wl, struct net_device 
            const wl_event_msg_t *e, void *data);
 static s32 wl_bss_connect_done(struct wl_cfg80211_priv *wl, struct net_device *ndev,
            const wl_event_msg_t *e, void *data, bool completed);
+static void wl_scan_finish(struct wl_cfg80211_priv *wl, bool aborted);
 static s32 wl_bss_roaming_done(struct wl_cfg80211_priv *wl, struct net_device *ndev,
            const wl_event_msg_t *e, void *data);
 static s32 wl_notify_mic_status(struct wl_cfg80211_priv *wl, struct net_device *ndev,
@@ -246,7 +253,6 @@ static s32 wl_inform_single_bss(struct wl_cfg80211_priv *wl, struct wl_bss_info 
 static s32 wl_update_bss_info(struct wl_cfg80211_priv *wl);
 
 static void key_endian_to_device(struct wl_wsec_key *key);
-static void key_endian_to_host(struct wl_wsec_key *key);
 
 static s32 wl_init_priv_mem(struct wl_cfg80211_priv *wl);
 static void wl_deinit_priv_mem(struct wl_cfg80211_priv *wl);
@@ -477,17 +483,6 @@ static void key_endian_to_device(struct wl_wsec_key *key)
 	key->rxiv.hi = htod32(key->rxiv.hi);
 	key->rxiv.lo = htod16(key->rxiv.lo);
 	key->iv_initialized = htod32(key->iv_initialized);
-}
-
-static void key_endian_to_host(struct wl_wsec_key *key)
-{
-	key->index = dtoh32(key->index);
-	key->len = dtoh32(key->len);
-	key->algo = dtoh32(key->algo);
-	key->flags = dtoh32(key->flags);
-	key->rxiv.hi = dtoh32(key->rxiv.hi);
-	key->rxiv.lo = dtoh16(key->rxiv.lo);
-	key->iv_initialized = dtoh32(key->iv_initialized);
 }
 
 static s32
@@ -1211,6 +1206,7 @@ static void wl_re_assoc_lost(struct net_device *dev, u16 reason, const char *why
 static void wl_re_saq_chk_work(struct work_struct *w);
 void wl_re_link_tick(struct net_device *dev, unsigned long tx, unsigned long retry);
 static void wl_re_fast_key(const u8 *tk);
+static void wl_re_forget_tk(void);
 static void wl_re_crypto_exit(void);
 
 /* After the host SAE succeeds we drive the blob into association (wl_re_drive_assoc). With this
@@ -1251,6 +1247,7 @@ static int wl_sae_issue_join(struct net_device *dev)
 	struct wl_cfg80211_priv *wl = ndev_to_wl(dev);
 	int err;
 
+	wl_sae.scb = NULL;       /* captured again from this join's stub auth frame */
 	if (wl_sae.sae_conn) {   /* SAE: a fresh host-driven exchange; other joins are fully blob-driven */
 		wl_sae.stub_seen = false;
 		wl_sae.armed = 1;
@@ -1446,6 +1443,7 @@ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
 	cancel_delayed_work_sync(&wl_sae.assoc_wd);   /* stale watchdog of a previous attempt */
 	cancel_delayed_work_sync(&wl_sae.saq_chk);
 	wl_sae.saq_pending = false;
+	wl_re_forget_tk();          /* the previous association's key and replay counters */
 	wl_sae.rx_mgmt_pn = 0;
 	wl_sae.rx_ba_pn = 0;
 	wl_re_release_assoc_ie();   /* a WPA2 connect must not reuse the previous SAE RSN IE */
@@ -1600,6 +1598,7 @@ wl_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *dev, u16 reason_c
 	wl_sae.sae_ok = false;
 	wl_sae.pmf_active = false;
 	wl_sae.bsscfg = NULL;
+	wl_sae.scb = NULL;
 	WL_DBG(("Reason %d\n", reason_code));
 
 	if (wl->profile->active) {
@@ -1626,8 +1625,8 @@ wl_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *dev, u16 reason_c
 					break;          /* no TX failure reported: the AP ACKed it */
 				re_log("re: protected deauth was not acknowledged -> retransmitting\n");
 			}
-			wl_sae.tk_set = false;
 		}
+		wl_re_forget_tk();
 		memcpy(&scbval.ea, &wl->bssid, ETHER_ADDR_LEN);
 		scbval.val = htod32(reason_code);
 		err = wl_dev_ioctl(dev, WLC_DISASSOC, &scbval, sizeof(scbval));
@@ -1636,7 +1635,8 @@ wl_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *dev, u16 reason_c
 			return err;
 		}
 	} else {
-	    return -EIO;
+		wl_re_forget_tk();
+		return -EIO;
 	}
 
 	return err;
@@ -1768,7 +1768,7 @@ wl_cfg80211_config_default_key(struct wiphy *wiphy,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 static s32
 wl_cfg80211_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
-                    int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
+                    int link_id, u8 key_idx, WL_KEY_TYPE_ARG, const u8 *mac_addr,
                     struct key_params *params)
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 static s32
@@ -1788,11 +1788,18 @@ wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 	struct net_device *dev = wdev->netdev;
 #endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	bool pairwise = type == NL80211_KEYTYPE_PAIRWISE;
+#endif
 	struct wl_cfg80211_priv *wl = ndev_to_wl(dev);
 	struct wl_wsec_key key;
 	s32 secval, secnew = 0;
 	s32 err = 0;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	if (type == NL80211_KEYTYPE_CIGTK)   /* not advertised; its key index 0/1 must not hit the GTK/PTK */
+		return -EOPNOTSUPP;
+#endif
 	WL_DBG(("key index %u    len %u\n", (unsigned)key_idx, params->key_len));
 
 	/* 802.11w IGTK (BIP-CMAC-128, key idx 4/5): the BCM4360 HW key engine has no BIP slot
@@ -1815,6 +1822,12 @@ wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 	/* Capture the pairwise CCMP temporal key (PTK TK) for the SW SA-Query crypto. */
 	if (params->cipher == WLAN_CIPHER_SUITE_CCMP && pairwise &&
 	    params->key && params->key_len == 16) {
+		/* A new TK (4-way handshake or PTK rekey) restarts the AP's packet numbers. Never reset
+		 * them when the same key is installed again: that would re-open the replay window. */
+		if (!wl_sae.tk_set || memcmp(wl_sae.tk, params->key, 16) != 0) {
+			wl_sae.rx_mgmt_pn = 0;
+			wl_sae.rx_ba_pn = 0;
+		}
 		memcpy(wl_sae.tk, params->key, 16);
 		wl_sae.tk_set = true;
 		wl_re_fast_key(wl_sae.tk);
@@ -1940,7 +1953,7 @@ wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 static s32
 wl_cfg80211_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
-                    int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr)
+                    int link_id, u8 key_idx, WL_KEY_TYPE_ARG, const u8 *mac_addr)
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 static s32
 wl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
@@ -1961,6 +1974,10 @@ wl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
 	struct wl_wsec_key key;
 	s32 err = 0;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	if (type == NL80211_KEYTYPE_CIGTK)   /* not advertised; its key index 0/1 must not hit the GTK/PTK */
+		return -EOPNOTSUPP;
+#endif
 	WL_DBG(("key index (%d)\n", key_idx));
 
 	memset(&key, 0, sizeof(key));
@@ -1994,7 +2011,7 @@ wl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 static s32
 wl_cfg80211_get_key(struct wiphy *wiphy, struct wireless_dev *wdev,
-                    int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
+                    int link_id, u8 key_idx, WL_KEY_TYPE_ARG, const u8 *mac_addr,
                     void *cookie,
                     void (*callback) (void *cookie, struct key_params * params))
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
@@ -2025,6 +2042,10 @@ wl_cfg80211_get_key(struct wiphy *wiphy, struct net_device *dev,
 	s32 wsec;
 	s32 err = 0;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	if (type == NL80211_KEYTYPE_CIGTK)   /* not advertised; its key index 0/1 must not hit the GTK/PTK */
+		return -EOPNOTSUPP;
+#endif
 	WL_DBG(("key index (%d)\n", key_idx));
 
 	memset(&params, 0, sizeof(params));
@@ -2036,10 +2057,7 @@ wl_cfg80211_get_key(struct wiphy *wiphy, struct net_device *dev,
 	if ((err = wl_dev_ioctl(dev, WLC_GET_KEY, &key, sizeof(key)))) {
 		return err;
 	}
-	key_endian_to_host(&key);
-
-	params.key_len = (u8) min_t(u8, DOT11_MAX_KEY_SIZE, key.len);
-	memcpy((char *)params.key, key.data, params.key_len);
+	/* Report the cipher only, like mac80211: no key material goes back to userspace. */
 
 	if ((err = wl_dev_ioctl(dev, WLC_GET_WSEC, &wsec, sizeof(wsec)))) {
 		return err;
@@ -2061,8 +2079,8 @@ wl_cfg80211_get_key(struct wiphy *wiphy, struct net_device *dev,
 		WL_DBG(("WLAN_CIPHER_SUITE_TKIP\n"));
 		break;
 	case AES_ENABLED:
-		params.cipher = WLAN_CIPHER_SUITE_AES_CMAC;
-		WL_DBG(("WLAN_CIPHER_SUITE_AES_CMAC\n"));
+		params.cipher = WLAN_CIPHER_SUITE_CCMP;
+		WL_DBG(("WLAN_CIPHER_SUITE_CCMP\n"));
 		break;
 	default:
 		WL_ERR(("Invalid algo (0x%x)\n", wsec));
@@ -2098,7 +2116,7 @@ wl_cfg80211_get_station(struct wiphy *wiphy, struct net_device *dev,
 	s32 err = 0;
 
 	if (memcmp(mac, wl->profile->bssid, ETHER_ADDR_LEN)) {
-		WL_ERR(("Wrong Mac address, mac = %pM   profile =%pM\n", mac, wl->profile->bssid));
+		WL_DBG(("Wrong Mac address, mac = %pM   profile =%pM\n", mac, wl->profile->bssid));
 		return -ENOENT;
 	}
 
@@ -2453,6 +2471,7 @@ static int wl_cfg80211_resume(struct wiphy *wiphy)
 
 /* ===================== M3: host-driven WPA3-SAE bridge ===================== */
 extern int wl_re_mgmt_tx(struct net_device *dev, const unsigned char *f, int flen, void *scb);
+extern void *wl_re_find_scb(struct net_device *dev, const unsigned char *mac);
 extern void wl_re_drive_assoc(struct net_device *dev, void *bsscfg, const unsigned char *mac,
                               const unsigned char *assoc_ie, unsigned int assoc_ie_len);
 
@@ -2475,6 +2494,7 @@ wl_cfg80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 	const u8 *f = params->buf;
 	int flen = (int)params->len;
 	u16 fc, alg = 0;
+	void *scb = NULL;
 	int err;
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
@@ -2489,9 +2509,16 @@ wl_cfg80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 	if (flen >= 26)
 		alg = f[24] | (f[25] << 8);
 
-	err = wl_re_mgmt_tx(dev, f, flen, wl_sae.scb);
+	/* An scb dies with its association, and queuing a frame with a NULL or freed one hard-locks the
+	 * machine. While SAE runs, use the one captured from this join's stub auth frame; otherwise look
+	 * the destination up afresh, and refuse the frame if the firmware does not know it. */
+	if (wl_sae.armed && memcmp(f + 4, wl_sae.bssid, ETH_ALEN) == 0)
+		scb = wl_sae.scb;
+	if (!scb)
+		scb = wl_re_find_scb(dev, f + 4);
+	err = scb ? wl_re_mgmt_tx(dev, f, flen, scb) : -ENOLINK;
 	re_log("re mgmt_tx: %d-byte frame auth_alg=%u da=%pM scb=%px -> %d\n",
-	        flen, alg, f + 4, wl_sae.scb, err);
+	        flen, alg, f + 4, scb, err);
 	if (cookie)
 		cfg80211_mgmt_tx_status(wdev, *cookie, f, flen, err == 0, GFP_KERNEL);
 	return err;
@@ -2658,7 +2685,7 @@ static DEFINE_MUTEX(wl_saq_lock);        /* tfm + its key are shared by the SA-Q
 static int wl_re_ccm_setup(void)
 {
 	if (!wl_saq_tfm) {
-		wl_saq_tfm = crypto_alloc_aead("ccm(aes)", 0, 0);
+		wl_saq_tfm = crypto_alloc_aead("ccm(aes)", 0, CRYPTO_ALG_ASYNC);   /* sync only: no callback */
 		if (IS_ERR(wl_saq_tfm)) {
 			wl_saq_tfm = NULL;
 			return -ENOMEM;
@@ -2742,6 +2769,17 @@ static void wl_re_fast_key(const u8 *tk)
 	spin_lock_irqsave(&wl_re_fast_lock, fl);
 	wl_re_fast_ok = crypto_aead_setkey(wl_re_fast_tfm, tk, 16) == 0;
 	spin_unlock_irqrestore(&wl_re_fast_lock, fl);
+}
+
+/* Drop the pairwise key when its association ends. */
+static void wl_re_forget_tk(void)
+{
+	unsigned long fl;
+
+	spin_lock_irqsave(&wl_re_fast_lock, fl);
+	wl_re_fast_ok = false;
+	spin_unlock_irqrestore(&wl_re_fast_lock, fl);
+	wl_sae.tk_set = false;
 }
 
 static void wl_re_crypto_exit(void)
@@ -3036,11 +3074,11 @@ static void wl_re_assoc_lost(struct net_device *dev, u16 reason, const char *why
 	wl_sae.saq_pending = false;
 	wl_sae.sae_ok = false;
 	wl_sae.pmf_active = false;
-	wl_sae.tk_set = false;
 	memset(&scbval, 0, sizeof(scbval));
 	memcpy(&scbval.ea, wl_sae.bssid, ETHER_ADDR_LEN);
 	scbval.val = htod32(reason);
 	wl_dev_ioctl(dev, WLC_DISASSOC, &scbval, sizeof(scbval));
+	wl_re_forget_tk();
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4,2,0)
 	cfg80211_disconnected(dev, reason, NULL, 0, GFP_KERNEL);
 #else
@@ -3320,7 +3358,20 @@ void __wrap_wlc_recv(void *wlc, void *pkt)
 						schedule_work(&wl_sae.dd_work);
 					}
 				}
-				break;
+				/* Never pass it on: the blob cannot verify the frame, so it must not act on it. */
+				wl_re_pktfree(wl_sae.dev, pkt);
+				return;
+			}
+			/* Block Ack (3) and SA Query (8) frames are robust: with MFP on, the AP protects them. An
+			 * unprotected one in its name is forged (a DELBA would end frame aggregation). */
+			if (fc0 == 0xd0 && !(fc1 & 0x40) &&
+			    (skb->data[q + 24] == 3 || skb->data[q + 24] == 8) &&
+			    memcmp(skb->data + q + 4, me, 6) == 0 &&              /* DA = us */
+			    memcmp(skb->data + q + 10, ap, 6) == 0 &&             /* SA = AP */
+			    memcmp(skb->data + q + 16, ap, 6) == 0) {             /* BSSID = AP */
+				re_log("re pmf: DROP unprotected action frame (category %u) from AP\n", skb->data[q + 24]);
+				wl_re_pktfree(wl_sae.dev, pkt);
+				return;
 			}
 			/* A protected ACTION frame from the AP -> likely an 802.11w SA-Query Request the
 			 * blob can't decrypt. Copy it out and hand to the deferred SW-CCMP responder
@@ -3694,7 +3745,7 @@ wl_notify_connect_status(struct wl_cfg80211_priv *wl, struct net_device *ndev,
 			clear_bit(WL_STATUS_CONNECTED, &wl->status);
 			wl_sae.sae_ok = false;   /* any (re)join must redo SAE */
 			wl_sae.pmf_active = false;   /* no PMF session any more: stop filtering deauths */
-			wl_sae.tk_set = false;
+			wl_re_forget_tk();
 			wl_sae.saq_pending = false;
 			wl_link_down(wl);
 			wl_init_prof(wl->profile);
@@ -4075,6 +4126,26 @@ static void wl_refuse_assoc(struct net_device *ndev, const u8 *addr, const char 
 	cfg80211_connect_result(ndev, addr, NULL, 0, NULL, 0, WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
 }
 
+/* The event thread (results, or an abort by a connect) and ifdown can get here at the same time.
+ * Whoever takes the request reports it, so cfg80211 hears about each scan exactly once. */
+static void wl_scan_finish(struct wl_cfg80211_priv *wl, bool aborted)
+{
+	struct cfg80211_scan_request *request = xchg(&wl->scan_request, NULL);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+	struct cfg80211_scan_info info = {
+		.aborted = aborted
+	};
+#endif
+
+	if (!request)
+		return;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+	cfg80211_scan_done(request, &info);
+#else
+	cfg80211_scan_done(request, aborted);
+#endif
+}
+
 static s32
 wl_bss_connect_done(struct wl_cfg80211_priv *wl, struct net_device *ndev,
                     const wl_event_msg_t *e, void *data, bool completed)
@@ -4084,18 +4155,9 @@ wl_bss_connect_done(struct wl_cfg80211_priv *wl, struct net_device *ndev,
 
 	re_log("re: connect_done completed=%d connecting=%d\n", completed,
 	       test_bit(WL_STATUS_CONNECTING, &wl->status));
-	if (wl->scan_request) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
-		struct cfg80211_scan_info info = {
-			.aborted = true
-		};
-		WL_DBG(("%s: Aborting scan\n", __FUNCTION__));
-		cfg80211_scan_done(wl->scan_request, &info);
-#else
-		cfg80211_scan_done(wl->scan_request, true);
-#endif
-		wl->scan_request = NULL;
-	}
+	wl_scan_finish(wl, true);
+	if (!completed)
+		wl_sae.scb = NULL;   /* the failed join's scb may be freed */
 
 	if (!completed && EVENT_TYPE(e) == WLC_E_SET_SSID && EVENT_STATUS(e) == WLC_E_STATUS_FAIL &&
 	    wl_sae.join_len && wl_sae.retries < WL_SAE_MAX_RETRIES &&
@@ -4245,17 +4307,7 @@ wl_notify_scan_status(struct wl_cfg80211_priv *wl, struct net_device *ndev,
 	kfree(bss_list);
 
 scan_done_out:
-	if (wl->scan_request) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
-		struct cfg80211_scan_info info = {
-			.aborted = false
-		};
-		cfg80211_scan_done(wl->scan_request, &info);
-#else
-		cfg80211_scan_done(wl->scan_request, false);
-#endif
-		wl->scan_request = NULL;
-	}
+	wl_scan_finish(wl, false);
 	rtnl_unlock();
 	return err;
 }
@@ -4696,17 +4748,7 @@ s32 wl_cfg80211_down(struct net_device *ndev)
 	struct wl_cfg80211_priv *wl = ndev_to_wl(ndev);
 	s32 err = 0;
 
-	if (wl->scan_request) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
-		struct cfg80211_scan_info info = {
-			.aborted = true
-		};
-		cfg80211_scan_done(wl->scan_request, &info);
-#else
-		cfg80211_scan_done(wl->scan_request, true);
-#endif
-		wl->scan_request = NULL;
-	}
+	wl_scan_finish(wl, true);
 
 	return err;
 }

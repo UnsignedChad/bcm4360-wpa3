@@ -220,10 +220,10 @@ int wl_re_mgmt_tx(struct net_device *dev, const unsigned char *f, int flen, void
 	uint16 fc;
 	int body_len = flen - 24;
 
-	if (!wl || !wl->wlc || flen < 24)
+	if (!wl || !wl->wlc || !scb || flen < 24)   /* a NULL scb hard-locks (see above) */
 		return -EINVAL;
 	fc = f[0] | (f[1] << 8);
-	bss = scb ? *(void **)((char *)scb + 0x18) : NULL;
+	bss = *(void **)((char *)scb + 0x18);
 	re_log("re mgmt_tx_lo: scb=%px bss=%px flen=%d\n", scb, bss, flen);
 
 	WL_LOCK(wl);
@@ -623,14 +623,19 @@ static const struct net_device_ops wl_netdev_ops =
 #else
 	.ndo_set_multicast_list = wl_set_multicast_list,
 #endif
+/* Since 5.15 the core never passes SIOCDEVPRIVATE/SIOCETHTOOL to ndo_do_ioctl; 7.4 removed it. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
 	.ndo_do_ioctl = wl_ioctl
+#endif
 };
 
 static const struct net_device_ops wl_netdev_monitor_ops =
 {
 	.ndo_start_xmit = wl_monitor_start,
 	.ndo_get_stats = wl_get_stats,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
 	.ndo_do_ioctl = wl_ioctl
+#endif
 };
 #endif 
 
@@ -1908,9 +1913,14 @@ wlc_ioctl_internal(struct net_device *dev, int cmd, void *buf, int len)
 	WL_TRACE(("wl%d: wlc_ioctl_internal: cmd 0x%x\n", wl->pub->unit, cmd));
 
 	WL_LOCK(wl);
+	/* Under cfg80211 the permission checks are cfg80211's job: everything that changes state already
+	 * needs CAP_NET_ADMIN there, while anyone may read signal, bitrate and TX power. */
+#ifdef USE_IW
 	if (!capable(CAP_NET_ADMIN)) {
 		bcmerror = BCME_EPERM;
-	} else {
+	} else
+#endif
+	{
 		bcmerror = wlc_ioctl(wl->wlc, cmd, buf, len, wlif->wlcif);
 	}
 	WL_UNLOCK(wl);
