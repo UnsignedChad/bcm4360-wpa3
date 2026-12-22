@@ -184,11 +184,17 @@ MDEST_DIR          ?= $(KBASE)/kernel/drivers/net/wireless
 CROSS_TOOLS        = /path/to/tools
 CROSS_KBUILD_DIR   = /path/to/kernel/tree
 
-# Since Linux 6.15 objtool fails hard on the proprietary blob embedded in wl.o (it does not
-# follow current kernel requirements, e.g. unannotated intra-function calls). Skip objtool for
-# the final wl.o link only (same workaround as Ubuntu's broadcom-sta package). Note this also
-# silences objtool's "can't find starting instruction" check on synthetic symbols.
-wl.o: override objtool-enabled =
+# objtool has to process our own code: it lists the return and retpoline thunk sites that the kernel
+# patches at load time, and it finishes jump labels. It cannot process the proprietary blob, which is
+# part of the linked wl.o (unannotated intra-function calls; a hard error since Linux 6.15).
+# So run it on each of our objects and never on wl.o:
+#   - kernels with IBT, LTO or KLP_BUILD would otherwise run it on wl.o only
+#   - `private` keeps the wl.o setting from being inherited by the objects wl.o is built from
+# --ibt is left out: file by file it would seal functions that only another file calls indirectly.
+wl-host-objs := $(addprefix $(obj)/,$(wl-objs))
+$(wl-host-objs): override objtool-enabled = y
+$(wl-host-objs): override objtool-args = $(filter-out --ibt,$(objtool-args-y)) $(if $(part-of-module),--module)
+$(obj)/wl.o: private override objtool-enabled =
 
 all:
 	KBUILD_NOPEDANTIC=1 make -C $(KBUILD_DIR) M=`pwd`

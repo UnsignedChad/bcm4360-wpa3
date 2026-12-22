@@ -68,8 +68,12 @@ auth→assoc advancer at `0x5b79d`), the RX dispatch (`wlc_recv`), and the PMK/k
   digit (`0x15b79d` vs `0x5b79d`), landing mid-instruction → `call <garbage>` → NX fault.
   *Verify every synthetic symbol is a real function start (`objdump -d --start-address=...`).
   (Older kernels flagged this at build time with `objtool: ... can't find starting instruction`;
-  since Linux 6.15 objtool cannot process the blob at all, so the Makefile skips it for the final
-  `wl.o` link and that safety net is gone.)*
+  since Linux 6.15 objtool cannot process the blob at all, so the Makefile runs it on our own
+  objects only, never on the linked `wl.o`, and that safety net is gone.)*
+- **`Unpatched return thunk in use` when `wl` loads** (up to 1.2). Skipping objtool for `wl.o` also
+  skipped it for our own code on some kernels (Ubuntu 7.3 and 7.4 among them). *The Makefile now
+  enables it per object. The blob keeps its plain returns and unprotected indirect calls: the kernel
+  cannot patch those, so the CPU mitigations that rely on such patching do not cover the blob.*
 - **Can't capture the panic.** efi-pstore is broken on Apple EFI; netconsole can't TX over a
   USB-ethernet NIC. *Stream `dmesg --follow` over SSH to a second machine — it flushes the oops
   before the reboot.*
@@ -232,9 +236,9 @@ If the AP uses the same SSID on 2.4 and 5 GHz, wpa_supplicant picks the stronger
 
 | Kernel | How | Result |
 |---|---|---|
-| 7.4.0 | version 1.2, build only, against the mainline-PPA headers with gcc 16 | builds |
-| 7.3.0-15, 6.12 | version 1.2, build only | builds |
-| 7.3.0-9 (Ubuntu 26.10) | version 1.1: loaded and used, Intel MacBookPro11,1 (BCM4360), FRITZ!Box 6690 in WPA2/WPA3 mixed mode (2.4 + 5 GHz, same SSID) | 45 min SAE soak: 529 pings, 0 outages, 6 AP rekeys accepted; 16 + 16 back-to-back reconnects (SAE / WPA2) all connected, none over 5.4 s; WPA2-PSK and SAE profiles switch without reloading; clean `rmmod`/`insmod`; wrong password fails cleanly; suspend/resume reconnects by itself; no kernel warnings |
+| 7.3.0-15, 6.12, 7.4.0 | version 1.2.1, build only (6.12 and 7.4 against the mainline-PPA headers, 7.4 with gcc 16) | builds; all return and retpoline thunk sites in our code are listed for the kernel to patch |
+| 7.3.0-15 (Ubuntu 26.10) | version 1.2: loaded and running, MacBookPro11,1 | connects; `iw dev wlp3s0 link` works without root; logs the return thunk warning fixed in 1.2.1 |
+| 7.3.0-9 (Ubuntu 26.10) | version 1.1: loaded and used, Intel MacBookPro11,1 (BCM4360), FRITZ!Box 6690 in WPA2/WPA3 mixed mode (2.4 + 5 GHz, same SSID) | 45 min SAE soak: 529 pings, 0 outages, 6 AP rekeys accepted; 16 + 16 back-to-back reconnects (SAE / WPA2) all connected, none over 5.4 s; WPA2-PSK and SAE profiles switch without reloading; clean `rmmod`/`insmod`; wrong password fails cleanly; suspend/resume reconnects by itself; no kernel warnings apart from the one at module load fixed in 1.2.1 |
 | 6.14, 6.17, 7.0, 7.1, 7.2 | version 1.1, build only, against the mainline-PPA header packages | builds |
 | 6.12 (Debian 13) | loaded and used, MacBookPro11,3, WPA3-only AP (previous release) | worked |
 

@@ -2629,7 +2629,8 @@ long __wrap_wlc_sendauth(void *a1, void *a2, void *a3, void *a4, int alg,
 	if (alg == 3 && wl_sae.armed && wl_sae.inited && !wl_sae.stub_seen) {
 		/* the stub is out: now (and only now) let wpa_supplicant start the real SAE exchange */
 		wl_sae.stub_seen = true;
-		mod_delayed_work(system_wq, &wl_sae.work, msecs_to_jiffies(WL_SAE_STUB_GRACE_MS));
+		cancel_delayed_work(&wl_sae.work);   /* replaces the fallback timer */
+		schedule_delayed_work(&wl_sae.work, msecs_to_jiffies(WL_SAE_STUB_GRACE_MS));
 	}
 	return ret;
 }
